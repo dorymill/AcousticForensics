@@ -8,6 +8,7 @@
 from scipy.io import wavfile
 import numpy as np
 import matplotlib.pyplot as plt
+from matplotlib.animation import FuncAnimation
 from scipy.signal import find_peaks
 from sklearn.decomposition import PCA
 from sklearn.linear_model import LogisticRegression
@@ -457,7 +458,7 @@ def process_platform(platform_name, folder_path, fs=48000, extraction_params=Non
                   alpha=0.6, s=50, c='steelblue', edgecolors='black', linewidth=0.5)
         ax.set_xlabel(f'PC1 ({pca.explained_variance_ratio_[0]:.2%})')
         ax.set_ylabel(f'PC2 ({pca.explained_variance_ratio_[1]:.2%})')
-        ax.set_title(f'{platform_name} - Shots in PCA Space (2D)')
+        ax.set_title(f'{platform_name} - Within-Platform PCA (2D)')
         ax.grid(True, alpha=0.3)
         plt.tight_layout()
         plt.show()
@@ -479,12 +480,36 @@ def process_platform(platform_name, folder_path, fs=48000, extraction_params=Non
     fig, ax = plt.subplots(figsize=(12, 6))
     x = np.tile(freqs_filtered, len(spectra_filtered))
     y = spectra_filtered.flatten()
-    h = ax.hist2d(x, y, bins=[100, 100], cmap='Blues')
-    ax.plot(freqs_filtered, mean_spectrum, linewidth=3, color='darkblue', label='Mean Spectrum')
+
+    # Exclude the numerical FFT floor near -200 dB from the vertical range.
+    visible_y = y[np.isfinite(y) & (y > -199.0)]
+
+    if len(visible_y) > 0:
+        y_min = float(np.percentile(visible_y, 1))
+        y_max = float(np.percentile(visible_y, 99.5))
+    else:
+        y_min = float(np.min(y))
+        y_max = float(np.max(y))
+
+    h = ax.hist2d(
+        x,
+        y,
+        bins=[100, 100],
+        range=[[freq_min, freq_max], [y_min, y_max]],
+        cmap='Blues',
+    )
+    ax.plot(
+        freqs_filtered,
+        mean_spectrum,
+        linewidth=3,
+        color='darkblue',
+        label='Mean Spectrum',
+    )
     ax.set_xlabel('Frequency (Hz)')
     ax.set_ylabel('Magnitude (dB)')
-    ax.set_title(f'{platform_name} - Spectral Density (100 Hz - 10 kHz)')
+    ax.set_title(f'{platform_name} - Spectral Density')
     ax.set_xlim([freq_min, freq_max])
+    ax.set_ylim([y_min, y_max])
     ax.legend(fontsize=11)
     ax.grid(True, alpha=0.3)
     plt.colorbar(h[3], ax=ax, label='Count')
@@ -500,7 +525,7 @@ def process_platform(platform_name, folder_path, fs=48000, extraction_params=Non
         ax.set_xlabel(f'PC1 ({pca.explained_variance_ratio_[0]:.2%})')
         ax.set_ylabel(f'PC2 ({pca.explained_variance_ratio_[1]:.2%})')
         ax.set_zlabel(f'PC3 ({pca.explained_variance_ratio_[2]:.2%})')
-        ax.set_title(f'{platform_name} - Shots in 3D PCA Space')
+        ax.set_title(f'{platform_name} - Within-Platform PCA (3D)')
         ax.legend(['Shots'], fontsize=12)
         plt.tight_layout()
         plt.show()
@@ -609,7 +634,13 @@ def analyze_labeled_data_pattern(csv_file):
         print(f"  Amplitude mean: {samples.mean():.6f}")
         print()
 
-def plot_platform_comparison(platforms_data, fs, freq_min=100, freq_max=10000):
+def plot_platform_comparison(
+    platforms_data,
+    fs,
+    freq_min=100,
+    freq_max=10000,
+    n_components=10,
+):
     """
     Generate comparison plots across all platforms.
     
@@ -619,18 +650,180 @@ def plot_platform_comparison(platforms_data, fs, freq_min=100, freq_max=10000):
         fs: Sample rate (Hz)
         freq_min: Minimum frequency for spectral analysis (Hz)
         freq_max: Maximum frequency for spectral analysis (Hz)
+        n_components: Number of pooled PCA components to compute
     """
     if not platforms_data:
         print("No platform data to plot")
         return
     
     num_platforms = len(platforms_data)
-    
-    # Create figure with 4 subplots for comparison
+
+    # Align spectra on the same frequency grid, then fit one PCA basis over all
+    # platforms. This prevents each platform from contributing its own PC axes.
+    common_freqs = np.asarray(platforms_data[0]['freqs'])
+    common_mask = (common_freqs >= freq_min) & (common_freqs <= freq_max)
+    common_freqs = common_freqs[common_mask]
+
+    pooled_spectra = []
+    pooled_platform_labels = []
+    for platform_index, platform in enumerate(platforms_data):
+        platform_freqs = np.asarray(platform['freqs'])
+        platform_spectra = np.asarray(platform['spectra'])
+
+        if not np.array_equal(platform_freqs, common_freqs):
+            mask = (platform_freqs >= freq_min) & (platform_freqs <= freq_max)
+            if not np.array_equal(platform_freqs[mask], common_freqs):
+                raise ValueError(
+                    f"Platform {platform['platform_name']} uses incompatible frequency bins"
+                )
+            platform_spectra = platform_spectra[:, mask]
+        else:
+            platform_spectra = platform_spectra[:, common_mask]
+
+        pooled_spectra.append(platform_spectra)
+        pooled_platform_labels.extend(
+            [platform_index] * len(platform_spectra)
+        )
+
+    pooled_spectra = np.vstack(pooled_spectra)
+    pooled_platform_labels = np.asarray(pooled_platform_labels)
+
+    pooled_scaler = StandardScaler()
+    pooled_spectra_scaled = pooled_scaler.fit_transform(pooled_spectra)
+    pooled_n_components = min(
+        int(n_components),
+        pooled_spectra_scaled.shape[0],
+        pooled_spectra_scaled.shape[1],
+        3,
+    )
+    pooled_n_components = max(1, pooled_n_components)
+    pooled_pca = PCA(n_components=pooled_n_components)
+    pooled_scores = pooled_pca.fit_transform(pooled_spectra_scaled)
+    shared_3d_rotation = None
+
+    # Create separate 2D and 3D multi-platform comparison figures.
+    colors = plt.cm.Set1(np.linspace(0, 1, num_platforms))
+    fig_2d, ax_2d = plt.subplots(figsize=(10, 7))
+    fig_2d.suptitle(
+        'Multi-Platform PCA Comparison (Shared Eigenbasis)',
+        fontsize=16,
+        fontweight='bold',
+    )
+
+    if pooled_n_components >= 2:
+        for i, platform in enumerate(platforms_data):
+            mask = pooled_platform_labels == i
+            ax_2d.scatter(
+                pooled_scores[mask, 0],
+                pooled_scores[mask, 1],
+                label=platform['platform_name'],
+                color=colors[i],
+                alpha=0.7,
+                s=50,
+                edgecolors='black',
+                linewidth=0.35,
+            )
+
+        ax_2d.set_xlabel(
+            f'PC1 ({pooled_pca.explained_variance_ratio_[0]:.2%})'
+        )
+        ax_2d.set_ylabel(
+            f'PC2 ({pooled_pca.explained_variance_ratio_[1]:.2%})'
+        )
+        ax_2d.set_title('Shared 2D PCA Scores')
+        ax_2d.legend()
+        ax_2d.grid(True, alpha=0.3)
+        fig_2d.tight_layout()
+    else:
+        fig_2d.delaxes(ax_2d)
+
+    if pooled_n_components >= 3:
+        fig_3d = plt.figure(figsize=(12, 8))
+        ax_3d = fig_3d.add_subplot(111, projection='3d')
+
+        for i, platform in enumerate(platforms_data):
+            mask = pooled_platform_labels == i
+            ax_3d.scatter(
+                pooled_scores[mask, 0],
+                pooled_scores[mask, 1],
+                pooled_scores[mask, 2],
+                label=platform['platform_name'],
+                color=colors[i],
+                alpha=0.7,
+                s=50,
+                edgecolors='black',
+                linewidth=0.35,
+            )
+
+        platform_centroids_3d = np.asarray([
+            np.mean(
+                pooled_scores[pooled_platform_labels == i, :3],
+                axis=0,
+            )
+            for i in range(num_platforms)
+        ])
+        ax_3d.scatter(
+            platform_centroids_3d[:, 0],
+            platform_centroids_3d[:, 1],
+            platform_centroids_3d[:, 2],
+            c=colors,
+            marker='o',
+            s=220,
+            edgecolors='black',
+            linewidth=1.5,
+            depthshade=False,
+            label='Platform Centroids',
+        )
+
+        for i, platform in enumerate(platforms_data):
+            centroid = platform_centroids_3d[i]
+            ax_3d.plot(
+                [0, centroid[0]],
+                [0, centroid[1]],
+                [0, centroid[2]],
+                color=colors[i],
+                linewidth=1.5,
+                linestyle=':',
+                alpha=0.8,
+            )
+
+        ax_3d.set_xlabel(
+            f'PC1 ({pooled_pca.explained_variance_ratio_[0]:.2%})'
+        )
+        ax_3d.set_ylabel(
+            f'PC2 ({pooled_pca.explained_variance_ratio_[1]:.2%})'
+        )
+        ax_3d.set_zlabel(
+            f'PC3 ({pooled_pca.explained_variance_ratio_[2]:.2%})'
+        )
+        ax_3d.set_title('Shared 3D PCA Scores')
+        ax_3d.legend()
+        fig_3d.tight_layout()
+        ax_3d.view_init(elev=25, azim=30)
+
+        def rotate_shared_pca(frame):
+            ax_3d.view_init(
+                elev=25,
+                azim=30 + (frame * 0.25),
+            )
+            return ()
+
+        fig_3d._rotation_animation = FuncAnimation(
+            fig_3d,
+            rotate_shared_pca,
+            frames=1440,
+            interval=80,
+            blit=False,
+            repeat=True,
+        )
+        shared_3d_rotation = fig_3d._rotation_animation
+
+    if pooled_n_components >= 2:
+        plt.show()
+
+    # Create figure with supporting platform comparisons.
     fig, axes = plt.subplots(2, 2, figsize=(16, 12))
     fig.suptitle('Multi-Platform Comparison', fontsize=16, fontweight='bold')
-    
-    colors = plt.cm.Set1(np.linspace(0, 1, num_platforms))
     
     # Plot 1: Mean Spectra Overlay
     ax = axes[0, 0]
@@ -648,21 +841,25 @@ def plot_platform_comparison(platforms_data, fs, freq_min=100, freq_max=10000):
     ax.grid(True, alpha=0.3)
     ax.set_xlim([freq_min, freq_max])
     
-    # Plot 2: 3D PCA Visualization
-    ax = plt.subplot(2, 2, 2, projection='3d')
-    for i, platform in enumerate(platforms_data):
-        if 'pca_scores' in platform and platform['pca_scores'].shape[1] >= 3:
-            ax.scatter(platform['pca_scores'][:, 0], 
-                      platform['pca_scores'][:, 1],
-                      platform['pca_scores'][:, 2],
-                      label=platform['platform_name'],
-                      color=colors[i], alpha=0.7, s=50)
-    
-    ax.set_xlabel('PC1', fontsize=10)
-    ax.set_ylabel('PC2', fontsize=10)
-    ax.set_zlabel('PC3', fontsize=10)
-    ax.set_title('3D PCA Scores', fontsize=12, fontweight='bold')
-    ax.legend()
+    # Plot 2: Pooled PCA explained variance
+    ax = axes[0, 1]
+    component_numbers = np.arange(1, len(pooled_pca.explained_variance_ratio_) + 1)
+    cumulative_variance = np.cumsum(pooled_pca.explained_variance_ratio_)
+    ax.plot(
+        component_numbers,
+        cumulative_variance,
+        marker='o',
+        linewidth=2.5,
+        markersize=8,
+        color='steelblue',
+    )
+    ax.fill_between(component_numbers, cumulative_variance, alpha=0.3, color='steelblue')
+    ax.set_xlabel('Number of Components', fontsize=11)
+    ax.set_ylabel('Cumulative Variance Explained', fontsize=11)
+    ax.set_title('Shared PCA Cumulative Variance', fontsize=12, fontweight='bold')
+    ax.grid(True, alpha=0.3)
+    ax.set_xticks(component_numbers)
+    ax.set_ylim([0, 1.05])
     
     # Plot 3: Shot Count Comparison
     ax = axes[1, 0]
@@ -679,21 +876,38 @@ def plot_platform_comparison(platforms_data, fs, freq_min=100, freq_max=10000):
         ax.text(bar.get_x() + bar.get_width()/2., height,
                f'{int(count)}', ha='center', va='bottom', fontsize=10)
     
-    # Plot 4: PCA Variance Explained
+    # Plot 4: Shared PCA platform separation summary
     ax = axes[1, 1]
+    platform_centroids = []
     for i, platform in enumerate(platforms_data):
-        if 'pca_result' in platform:
-            var_explained = platform['pca_result'].explained_variance_ratio_
-            ax.plot(range(1, len(var_explained) + 1), np.cumsum(var_explained),
-                   marker='o', label=platform['platform_name'],
-                   color=colors[i], linewidth=2, markersize=8)
-    
-    ax.set_xlabel('Number of Components', fontsize=11)
-    ax.set_ylabel('Cumulative Variance Explained', fontsize=11)
-    ax.set_title('PCA Cumulative Variance', fontsize=12, fontweight='bold')
-    ax.legend()
+        mask = pooled_platform_labels == i
+        platform_centroids.append(np.mean(pooled_scores[mask, :3], axis=0))
+
+    platform_centroids = np.asarray(platform_centroids)
+    ax.scatter(
+        platform_centroids[:, 0],
+        platform_centroids[:, 1],
+        s=180,
+        c=colors,
+        edgecolors='black',
+        linewidth=0.8,
+    )
+    for i, platform in enumerate(platforms_data):
+        ax.annotate(
+            platform['platform_name'],
+            (platform_centroids[i, 0], platform_centroids[i, 1]),
+            xytext=(5, 5),
+            textcoords='offset points',
+            fontsize=10,
+        )
+    ax.set_xlabel(
+        f'PC1 ({pooled_pca.explained_variance_ratio_[0]:.2%})'
+    )
+    ax.set_ylabel(
+        f'PC2 ({pooled_pca.explained_variance_ratio_[1]:.2%})'
+    )
+    ax.set_title('Platform Centroids in Shared 2D PCA Space')
     ax.grid(True, alpha=0.3)
-    ax.set_ylim([0, 1.05])
     
     plt.tight_layout()
     plt.show()
@@ -707,7 +921,25 @@ def plot_platform_comparison(platforms_data, fs, freq_min=100, freq_max=10000):
         print(f"  Shots extracted: {len(platform['shots'])}")
         if 'pca_result' in platform:
             print(f"  PCA variance (PC1): {platform['pca_result'].explained_variance_ratio_[0]:.4f}")
+    print("\nShared pooled PCA:")
+    print(
+        "  Explained variance: "
+        f"{pooled_pca.explained_variance_ratio_.tolist()}"
+    )
+    print(
+        "  Cumulative variance: "
+        f"{np.cumsum(pooled_pca.explained_variance_ratio_).tolist()}"
+    )
     print(f"{'='*80}\n")
+    
+    return {
+        'pooled_pca': pooled_pca,
+        'pooled_scaler': pooled_scaler,
+        'pooled_scores': pooled_scores,
+        'pooled_platform_labels': pooled_platform_labels,
+        'pooled_freqs': common_freqs,
+        'shared_3d_rotation': shared_3d_rotation,
+    }
 
 def test_random_shot_platform_likelihood(
     platforms_data,
@@ -970,6 +1202,452 @@ def test_random_shot_platform_likelihood(
         'confusion': confusion,
     }
 
+def optimize_pca_classifier(
+    platforms_data,
+    freq_min=0.0,
+    freq_max=24000.0,
+    freq_bin_size=500.0,
+    n_components_values=(2, 3, 5, 7, 10),
+    n_test_shots=20,
+    n_splits=5,
+    random_seed=42,
+):
+    """
+    Grid-search n_components, freq_min, and freq_max for the pooled
+    PCA/logistic-regression platform classifier.
+
+    freq_min and freq_max are the analysis bounds from the global config.
+    They are always included among the frequency candidates.
+    freq_bin_size controls the spacing of frequency endpoints.
+
+    Each split holds out the same class-balanced number of shots and fits the
+    scaler, PCA transform, and logistic classifier only on training shots.
+    """
+    print("[+] Beginning PCA Hyperparameter optimization. . .")
+
+    if len(platforms_data) < 2:
+        print("\nPCA classifier optimization requires at least two platforms.")
+        return None
+
+    if not isinstance(n_splits, (int, np.integer)) or isinstance(n_splits, bool) or n_splits < 1:
+        raise ValueError("n_splits must be a positive integer")
+    if not isinstance(n_test_shots, (int, np.integer)) or isinstance(n_test_shots, bool) or n_test_shots < 1:
+        raise ValueError("n_test_shots must be a positive integer")
+
+    freq_min = float(freq_min)
+    freq_max = float(freq_max)
+    freq_bin_size = float(freq_bin_size)
+    if not np.isfinite(freq_min) or not np.isfinite(freq_max):
+        raise ValueError("Global frequency bounds must be finite")
+    if freq_min >= freq_max:
+        raise ValueError("Global freq_min must be less than freq_max")
+    if not np.isfinite(freq_bin_size) or freq_bin_size <= 0:
+        raise ValueError("freq_bin_size must be a positive finite number")
+
+    n_components_values = sorted({
+        int(value) for value in n_components_values
+        if isinstance(value, (int, np.integer)) and not isinstance(value, bool) and value > 0
+    })
+    candidate_grid = np.arange(
+        freq_min,
+        freq_max + (freq_bin_size * 0.5),
+        freq_bin_size,
+        dtype=float,
+    )
+    candidate_grid = np.unique(
+        np.append(candidate_grid, freq_max)
+    )
+    freq_min_values = sorted(
+        float(value)
+        for value in candidate_grid
+        if freq_min <= value < freq_max
+    )
+    freq_max_values = sorted(
+        float(value)
+        for value in candidate_grid
+        if freq_min < value <= freq_max
+    )
+
+    if not n_components_values:
+        raise ValueError("n_components_values must contain positive integers")
+    if not freq_min_values or not freq_max_values:
+        raise ValueError("Frequency ranges require non-empty candidate lists")
+
+    platform_names = [platform['platform_name'] for platform in platforms_data]
+    num_platforms = len(platforms_data)
+
+    spectra_by_platform = []
+    frequencies_by_platform = []
+    for platform in platforms_data:
+        if 'spectra' not in platform or 'freqs' not in platform:
+            raise ValueError(
+                f"Platform {platform['platform_name']} has no spectra or frequency data"
+            )
+        spectra_by_platform.append(np.asarray(platform['spectra']))
+        frequencies_by_platform.append(np.asarray(platform['freqs']))
+
+    common_freqs = frequencies_by_platform[0]
+    for freqs in frequencies_by_platform[1:]:
+        if not np.array_equal(freqs, common_freqs):
+            raise ValueError("Platform frequency grids do not match")
+
+    base_test_count, extra_test_count = divmod(int(n_test_shots), num_platforms)
+    for i, spectra in enumerate(spectra_by_platform):
+        platform_test_count = base_test_count + (1 if i < extra_test_count else 0)
+        if platform_test_count < 1:
+            raise ValueError(
+                "n_test_shots is too small to hold out a shot from every platform"
+            )
+        if platform_test_count >= len(spectra):
+            raise ValueError(
+                f"n_test_shots={n_test_shots} leaves too few training samples "
+                f"from {platform_names[i]}"
+            )
+
+    rng = np.random.default_rng(random_seed)
+    split_indices = []
+    for _ in range(int(n_splits)):
+        train_indices_by_platform = []
+        test_indices_by_platform = []
+        for i, spectra in enumerate(spectra_by_platform):
+            platform_test_count = base_test_count + (1 if i < extra_test_count else 0)
+            test_indices = rng.choice(
+                len(spectra),
+                size=platform_test_count,
+                replace=False,
+            )
+            train_indices = np.setdiff1d(np.arange(len(spectra)), test_indices)
+            train_indices_by_platform.append(train_indices)
+            test_indices_by_platform.append(test_indices)
+        split_indices.append((train_indices_by_platform, test_indices_by_platform))
+
+    def average_spectra_by_frequency_bin(spectra_band, band_freqs, bin_size):
+        edges = [float(candidate_freq_min)]
+        edge = float(candidate_freq_min)
+        while edge + bin_size < candidate_freq_max:
+            edge += bin_size
+            edges.append(edge)
+        if edges[-1] < candidate_freq_max:
+            edges.append(float(candidate_freq_max))
+
+        binned_spectra = []
+        for bin_index in range(len(edges) - 1):
+            bin_low = edges[bin_index]
+            bin_high = edges[bin_index + 1]
+            if bin_index == len(edges) - 2:
+                bin_mask = (
+                    (band_freqs >= bin_low)
+                    & (band_freqs <= bin_high)
+                )
+            else:
+                bin_mask = (
+                    (band_freqs >= bin_low)
+                    & (band_freqs < bin_high)
+                )
+            if np.any(bin_mask):
+                binned_spectra.append(
+                    np.mean(spectra_band[:, bin_mask], axis=1)
+                )
+
+        if not binned_spectra:
+            raise ValueError(
+                "The frequency band contains no valid FFT frequency bins"
+            )
+        return np.column_stack(binned_spectra)
+
+    results = []
+    for candidate_freq_min in freq_min_values:
+        for candidate_freq_max in freq_max_values:
+            if candidate_freq_min >= candidate_freq_max:
+                continue
+
+            band_mask = (
+                (common_freqs >= candidate_freq_min)
+                & (common_freqs <= candidate_freq_max)
+            )
+            if np.count_nonzero(band_mask) < 2:
+                continue
+
+            for requested_components in n_components_values:
+                split_accuracy = []
+                split_rmse = []
+                valid_split = True
+
+                for train_indices_by_platform, test_indices_by_platform in split_indices:
+                    train_spectra = []
+                    train_labels = []
+                    test_spectra = []
+                    test_labels = []
+
+                    for i, spectra in enumerate(spectra_by_platform):
+                        spectra_band = spectra[:, band_mask]
+                        band_freqs = common_freqs[band_mask]
+                        spectra_binned = average_spectra_by_frequency_bin(
+                            spectra_band,
+                            band_freqs,
+                            freq_bin_size,
+                        )
+                        train_indices = train_indices_by_platform[i]
+                        test_indices = test_indices_by_platform[i]
+
+                        if len(train_indices) == 0:
+                            valid_split = False
+                            break
+                        train_spectra.append(spectra_binned[train_indices])
+                        train_labels.extend([i] * len(train_indices))
+                        test_spectra.append(spectra_binned[test_indices])
+                        test_labels.extend([i] * len(test_indices))
+
+                    if not valid_split:
+                        break
+
+                    X_train = np.vstack(train_spectra)
+                    y_train = np.asarray(train_labels)
+                    X_test = np.vstack(test_spectra)
+                    y_test = np.asarray(test_labels)
+
+                    available_components = min(
+                        requested_components,
+                        X_train.shape[0],
+                        X_train.shape[1],
+                    )
+                    if available_components < 1:
+                        valid_split = False
+                        break
+
+                    scaler = StandardScaler()
+                    X_train_scaled = scaler.fit_transform(X_train)
+                    X_test_scaled = scaler.transform(X_test)
+
+                    pca = PCA(n_components=available_components)
+                    X_train_pca = pca.fit_transform(X_train_scaled)
+                    X_test_pca = pca.transform(X_test_scaled)
+
+                    classifier = LogisticRegression(
+                        solver='lbfgs',
+                        max_iter=1000,
+                        random_state=random_seed,
+                    )
+                    classifier.fit(X_train_pca, y_train)
+
+                    predicted_labels = classifier.predict(X_test_pca)
+                    probabilities = classifier.predict_proba(X_test_pca)
+                    class_ids = np.asarray(classifier.classes_, dtype=int)
+                    ordered_probabilities = np.zeros((len(X_test), num_platforms))
+                    for column, class_id in enumerate(class_ids):
+                        ordered_probabilities[:, class_id] = probabilities[:, column]
+
+                    one_hot_true = np.zeros((len(y_test), num_platforms))
+                    one_hot_true[np.arange(len(y_test)), y_test] = 1.0
+
+                    split_accuracy.append(
+                        float(np.mean(predicted_labels == y_test))
+                    )
+                    split_rmse.append(
+                        float(np.sqrt(np.mean(
+                            (ordered_probabilities - one_hot_true) ** 2
+                        )))
+                    )
+
+                if not valid_split or not split_accuracy:
+                    continue
+
+                results.append({
+                    'n_components': requested_components,
+                    'effective_n_components': available_components,
+                    'freq_min': candidate_freq_min,
+                    'freq_max': candidate_freq_max,
+                    'accuracy_mean': float(np.mean(split_accuracy)),
+                    'accuracy_std': float(np.std(split_accuracy)),
+                    'rmse_mean': float(np.mean(split_rmse)),
+                    'rmse_std': float(np.std(split_rmse)),
+                    'n_splits': len(split_accuracy),
+                })
+
+    if not results:
+        raise ValueError(
+            "No valid hyperparameter combinations were found. "
+            "Check the frequency candidates and PCA component limits."
+        )
+
+    results.sort(
+        key=lambda result: (
+            -result['accuracy_mean'],
+            result['rmse_mean'],
+            abs(result['freq_max'] - result['freq_min']),
+            result['n_components'],
+        )
+    )
+
+    print(f"\n{'='*80}")
+    print("PCA CLASSIFIER HYPERPARAMETER OPTIMIZATION")
+    print(f"{'='*80}")
+    print(f"Platforms: {', '.join(platform_names)}")
+    print(f"Global frequency bounds: {freq_min:.0f}-{freq_max:.0f} Hz")
+    print(f"Frequency bin size: {freq_bin_size:.0f} Hz")
+    print(f"Cross-validation splits: {n_splits}")
+    print(f"Held-out shots per split: {n_test_shots} total")
+
+    for rank, result in enumerate(results[:10], start=1):
+        print(
+            f"{rank}. components={result['n_components']}, "
+            f"freq={result['freq_min']:.0f}-{result['freq_max']:.0f} Hz, "
+            f"accuracy={result['accuracy_mean']:.2%} "
+            f"+/- {result['accuracy_std']:.2%}, "
+            f"RMSE={result['rmse_mean']:.6f} "
+            f"+/- {result['rmse_std']:.6f}"
+        )
+    print(f"{'='*80}\n")
+
+    # Accuracy and RMSE heatmaps, aggregated over PCA component candidates.
+    freq_pairs = sorted({
+        (result['freq_min'], result['freq_max'])
+        for result in results
+    })
+    unique_freq_mins = sorted({pair[0] for pair in freq_pairs})
+    unique_freq_maxs = sorted({pair[1] for pair in freq_pairs})
+    accuracy_points = []
+    rmse_points = []
+    point_freq_mins = []
+    point_freq_maxs = []
+
+    for freq_min_value, freq_max_value in freq_pairs:
+        matching = [
+            result for result in results
+            if result['freq_min'] == freq_min_value
+            and result['freq_max'] == freq_max_value
+        ]
+        if matching:
+            point_freq_mins.append(freq_min_value)
+            point_freq_maxs.append(freq_max_value)
+            accuracy_points.append(
+                max(result['accuracy_mean'] for result in matching)
+            )
+            rmse_points.append(
+                min(result['rmse_mean'] for result in matching)
+            )
+
+    point_freq_mins = np.asarray(point_freq_mins)
+    point_freq_maxs = np.asarray(point_freq_maxs)
+    accuracy_points = np.asarray(accuracy_points)
+    rmse_points = np.asarray(rmse_points)
+
+    fig, axes = plt.subplots(2, 2, figsize=(16, 12))
+    fig.suptitle(
+        'PCA/Logistic-Regression Hyperparameter Optimization',
+        fontsize=16,
+        fontweight='bold',
+    )
+
+    ax = axes[0, 0]
+    if len(accuracy_points) >= 3:
+        contour = ax.tricontourf(
+            point_freq_maxs,
+            point_freq_mins,
+            accuracy_points,
+            levels=20,
+            cmap='Blues',
+            vmin=0.0,
+            vmax=1.0,
+        )
+    else:
+        contour = ax.scatter(
+            point_freq_maxs,
+            point_freq_mins,
+            c=accuracy_points,
+            cmap='Blues',
+            s=80,
+            vmin=0.0,
+            vmax=1.0,
+        )
+    ax.set_xlim([freq_min, freq_max])
+    ax.set_ylim([freq_min, freq_max])
+    ax.set_xlabel('Maximum Frequency (Hz)')
+    ax.set_ylabel('Minimum Frequency (Hz)')
+    ax.set_title('Best Accuracy by Frequency Band')
+    ax.grid(True, alpha=0.25)
+    plt.colorbar(contour, ax=ax, label='Accuracy')
+
+    ax = axes[0, 1]
+    if len(rmse_points) >= 3:
+        contour = ax.tricontourf(
+            point_freq_maxs,
+            point_freq_mins,
+            rmse_points,
+            levels=20,
+            cmap='Reds_r',
+        )
+    else:
+        contour = ax.scatter(
+            point_freq_maxs,
+            point_freq_mins,
+            c=rmse_points,
+            cmap='Reds_r',
+            s=80,
+        )
+    ax.set_xlim([freq_min, freq_max])
+    ax.set_ylim([freq_min, freq_max])
+    ax.set_xlabel('Maximum Frequency (Hz)')
+    ax.set_ylabel('Minimum Frequency (Hz)')
+    ax.set_title('Lowest RMSE by Frequency Band')
+    ax.grid(True, alpha=0.25)
+    plt.colorbar(contour, ax=ax, label='RMSE')
+
+    ax = axes[1, 0]
+    accuracy_by_components = []
+    for components in n_components_values:
+        matching = [
+            result['accuracy_mean'] for result in results
+            if result['n_components'] == components
+        ]
+        if matching:
+            accuracy_by_components.append((components, float(np.mean(matching))))
+    if accuracy_by_components:
+        ax.plot(
+            [item[0] for item in accuracy_by_components],
+            [item[1] for item in accuracy_by_components],
+            marker='o',
+            linewidth=2,
+            color='steelblue',
+        )
+    ax.set_xlabel('PCA Components')
+    ax.set_ylabel('Mean Accuracy')
+    ax.set_title('Accuracy versus PCA Components')
+    ax.set_xticks(n_components_values)
+    ax.set_ylim([0, 1.05])
+    ax.grid(True, alpha=0.3)
+
+    ax = axes[1, 1]
+    rmse_by_components = []
+    for components in n_components_values:
+        matching = [
+            result['rmse_mean'] for result in results
+            if result['n_components'] == components
+        ]
+        if matching:
+            rmse_by_components.append((components, float(np.mean(matching))))
+    if rmse_by_components:
+        ax.plot(
+            [item[0] for item in rmse_by_components],
+            [item[1] for item in rmse_by_components],
+            marker='o',
+            linewidth=2,
+            color='firebrick',
+        )
+    ax.set_xlabel('PCA Components')
+    ax.set_ylabel('Mean RMSE')
+    ax.set_title('RMSE versus PCA Components')
+    ax.set_xticks(n_components_values)
+    ax.grid(True, alpha=0.3)
+
+    plt.tight_layout()
+    plt.show()
+
+    return {
+        'best': results[0],
+        'results': results,
+    }
+
 def show_peaks_on_waveform(wav_file, fs, audio_norm, peaks, peak_props):
     """
     Display waveform with detected peaks marked for easy manual labeling.
@@ -1024,12 +1702,15 @@ if __name__ == "__main__":
     # Global config
     config = {
         'fs': 48000,
-        'freq_min': 666,
-        'freq_max': 10000,
+        'freq_min': 1500,
+        'freq_max': 19000,
         'zero_pad_length': 8192,
         'n_components': 10,
         'n_test_shots': 20,
         'random_seed': 42,
+        'n_components_values': np.arange(1, 15),
+        'freq_bin_size': 666.667,
+        'n_splits': 3,
     }
     
     # Configuration for each platform
@@ -1037,11 +1718,11 @@ if __name__ == "__main__":
         {
             'name': 'Sig P365',
             'folder': r"C:\Users\Asmod\School\UNH ECE 814\Final Project\Sig 365",
-            'label': 'Sig P365',
+            'label': 'Sig P365 XL',
             'display_shots': False,
             'exclude_keyword': 'Noise',
             'extraction_params': {
-                'pre_trigger_ms': 0.2,
+                'pre_trigger_ms': 0.1,
                 'pre_trigger_no_crack_ms': 0.5,
                 'extract_dur_ms': 1.6,
                 'lockout_ms': 100.0,
@@ -1053,7 +1734,23 @@ if __name__ == "__main__":
         {
             'name': 'Canik',
             'folder': r"C:\Users\Asmod\School\UNH ECE 814\Final Project\Canik",
-            'label': 'Canik',
+            'label': 'Canik Rival',
+            'display_shots': False,
+            'exclude_keyword': 'Noise',
+            'extraction_params': {
+                'pre_trigger_ms': 0.15, 
+                'pre_trigger_no_crack_ms': 0.5,
+                'extract_dur_ms': 1.5,
+                'lockout_ms': 100.0,
+                'peak_ratio': 0.75,
+                'sonic_crack_max_duration_ms': 0.17,
+                'sonic_crack_cutoff_ms': 0.0, 
+            }
+        },
+        {
+            'name': 'Beretta 92FS',
+            'folder': r"C:\Users\Asmod\School\UNH ECE 814\Final Project\Beretta",
+            'label': 'Beretta 92FS',
             'display_shots': False,
             'exclude_keyword': 'Noise',
             'extraction_params': {
@@ -1095,11 +1792,23 @@ if __name__ == "__main__":
     # Generate comparison plots
     if len(platforms_data) > 1:
 
-        plot_platform_comparison(
+        optimize_pca_classifier(
+            platforms_data,
+            freq_min=config['freq_min'],
+            freq_max=config['freq_max'],
+            freq_bin_size=config['freq_bin_size'],
+            n_components_values=config['n_components_values'],
+            n_test_shots=config['n_test_shots'],
+            n_splits=config['n_splits'],
+            random_seed=config['random_seed'],
+        )
+
+        shared_comparison = plot_platform_comparison(
             platforms_data,
             fs=config['fs'],
             freq_min=config['freq_min'],
-            freq_max=config['freq_max']
+            freq_max=config['freq_max'],
+            n_components=config['n_components'],
         )
 
         test_random_shot_platform_likelihood(
